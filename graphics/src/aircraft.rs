@@ -7,7 +7,7 @@ use embedded_graphics::{
 };
 use micromath::F32Ext;
 
-use crate::RadarScale;
+use crate::geometry::Projection;
 
 const LABEL_FONT: &MonoFont<'static> = &FONT_5X8;
 const AIRCRAFT_COLOUR: Rgb565 = Rgb565::GREEN;
@@ -34,15 +34,13 @@ impl<'a> Aircraft<'a> {
     pub(crate) fn draw<D>(
         &self,
         target: &mut D,
+        projection: &Projection,
         top_heading: f32,
-        center: Point,
-        radar_radius: i32,
-        scale: RadarScale,
     ) -> Result<(), D::Error>
     where
         D: DrawTarget<Color = Rgb565>,
     {
-        let position = self.position_to_radar(center, radar_radius, scale, top_heading);
+        let position = projection.project(self.x, self.y);
         self.draw_track(target, position, top_heading)?;
         self.draw_symbol(target, position)?;
         self.draw_label(target, position)?;
@@ -131,26 +129,26 @@ impl<'a> Aircraft<'a> {
         Ok(())
     }
 
-    fn position_to_radar(
-        &self,
-        center: Point,
-        radar_radius: i32,
-        scale: RadarScale,
-        top_heading: f32,
-    ) -> Point {
-        let pixels_per_meter = radar_radius as f32 / scale.to_meters() as f32;
+    // fn position_to_radar(
+    //     &self,
+    //     center: Point,
+    //     radar_radius: i32,
+    //     scale: RadarScale,
+    //     top_heading: f32,
+    // ) -> Point {
+    //     let pixels_per_meter = radar_radius as f32 / scale.to_meters() as f32;
 
-        let (sin, cos) = top_heading.to_radians().sin_cos();
+    //     let (sin, cos) = top_heading.to_radians().sin_cos();
 
-        let x = self.x * cos - self.y * sin;
-        let y = -(self.x * sin + self.y * cos);
+    //     let x = self.x * cos - self.y * sin;
+    //     let y = -(self.x * sin + self.y * cos);
 
-        center
-            + Point::new(
-                (x * pixels_per_meter).round() as i32,
-                (y * pixels_per_meter).round() as i32,
-            )
-    }
+    //     center
+    //         + Point::new(
+    //             (x * pixels_per_meter).round() as i32,
+    //             (y * pixels_per_meter).round() as i32,
+    //         )
+    // }
 }
 
 fn caclulate_heading_point(heading: f32) -> Point {

@@ -13,7 +13,7 @@ use micromath::F32Ext;
 // config
 const COMPASS_HEADING_FONT: &MonoFont<'static> = &FONT_9X18_BOLD;
 const SCALE_FONT: &MonoFont<'static> = &FONT_6X9;
-const RADAR_COLOUR: Rgb565 = Rgb565::WHITE;
+const RADAR_COLOUR: Rgb565 = Rgb565::new(6, 13, 7);
 
 // dont actually need this in the end - so set at 0
 // but a useful opt to have
@@ -62,7 +62,7 @@ where
         outer_diameter * 30 / 190,
     ] {
         Circle::with_center(center, d)
-            .into_styled(PrimitiveStyle::with_stroke(RADAR_COLOUR, 2))
+            .into_styled(PrimitiveStyle::with_stroke(RADAR_COLOUR, 1))
             .draw(target)?;
     }
     Ok(())
@@ -83,11 +83,11 @@ where
     let west = point_at_heading(center, relative_heading(270.0, top_heading), outer_radius);
 
     Line::new(north, south)
-        .into_styled(PrimitiveStyle::with_stroke(RADAR_COLOUR, 2))
+        .into_styled(PrimitiveStyle::with_stroke(RADAR_COLOUR, 1))
         .draw(target)?;
 
     Line::new(east, west)
-        .into_styled(PrimitiveStyle::with_stroke(RADAR_COLOUR, 2))
+        .into_styled(PrimitiveStyle::with_stroke(RADAR_COLOUR, 1))
         .draw(target)?;
     Ok(())
 }
@@ -101,7 +101,7 @@ fn draw_radar_compass<D>(
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    let compass_style = MonoTextStyle::new(COMPASS_HEADING_FONT, Rgb565::RED);
+    let compass_style = MonoTextStyle::new(COMPASS_HEADING_FONT, Rgb565::CSS_LIGHT_GRAY);
     let text_style = TextStyleBuilder::new()
         .alignment(Alignment::Center)
         .baseline(Baseline::Middle)

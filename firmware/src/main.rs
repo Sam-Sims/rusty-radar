@@ -5,7 +5,7 @@ use cst816s::{
     Cst816s,
     command::{Gesture, IrqCtl},
 };
-use embassy_time::{Duration, Instant, with_deadline};
+use embassy_time::{Duration, Instant, Timer, with_deadline};
 use esp_idf_svc::{eventloop::EspSystemEventLoop, hal::{
     delay::Delay,
     gpio::{self, PinDriver, Pull},
@@ -30,15 +30,23 @@ use embedded_svc::{
 
 use serde::Deserialize;
 
-use gc9a01::{Gc9a01, SPIDisplayInterface, mode::BasicMode, prelude::*};
-use rusty_radar_graphics::{Aircraft, RadarScale};
+use gc9a01::{Gc9a01, SPIDisplayInterface, mode::{BasicMode, BufferedGraphics}, prelude::*};
+use rusty_radar_graphics::{Aircraft, RadarScale, Airport, Runway};
 
 mod utils;
+
+const API_BASE: &str = env!("RUSTY_RADAR_API");
 
 type BasicRadarDisplay = Gc9a01<
     SPIInterface<spi::SpiSingleDeviceDriver<'static>, PinDriver<'static, gpio::Output>>,
     DisplayResolution240x240,
     BasicMode,
+>;
+
+type RadarDisplay = Gc9a01<
+    SPIInterface<spi::SpiSingleDeviceDriver<'static>, PinDriver<'static, gpio::Output>>,
+    DisplayResolution240x240,
+    BufferedGraphics<DisplayResolution240x240>,
 >;
 
 #[derive(Deserialize, Debug)]
@@ -53,6 +61,57 @@ struct ApiAircraft {
     track: Option<f64>,
     label: String,
 }
+
+impl ApiAircraft {
+    fn to_aircraft(&self) -> Aircraft<'_> {
+        let track = self.track
+            .and_then(track_to_heading)
+            .unwrap_or(0.0);
+
+        Aircraft::new(
+            self.position_offset.x as f32,
+            self.position_offset.y as f32,
+            track,
+            &self.label,
+        )
+    }
+}
+
+#[derive(Deserialize, Debug)]
+struct ApiAirport {
+    icao: String,
+    position_offset: PositionOffset,
+    runways: Vec<ApiRunway>,
+}
+
+impl ApiAirport {
+    fn to_airport<'a>(&'a self, runways: &'a [Runway<'a>]) -> Airport<'a> {           Airport::new(
+            &self.icao,
+            self.position_offset.x as f32,
+            self.position_offset.y as f32,
+            runways,
+        )
+    }
+}
+
+  #[derive(Deserialize, Debug)]
+  struct ApiRunway {
+      start: PositionOffset,
+      end: PositionOffset,
+      start_ident: String,
+      end_ident: String,
+  }
+
+  impl ApiRunway {
+        fn to_runway(&self) -> Runway<'_> {
+            Runway::new(
+                (self.start.x as f32, self.start.y as f32),
+                (self.end.x as f32, self.end.y as f32),
+                &self.start_ident,
+                &self.end_ident,
+            )
+        }
+    }
 
 // pin out reference: https://docs.waveshare.com/assets/images/ESP32-S3-Touch-LCD-1.28-pin-4c11432ab715535bf20f334d46ebefbf.webp
 fn initalise_display(
@@ -124,11 +183,21 @@ fn initalise_touch(
     Ok(touch_device)
 }
 
-pub fn request_planes(client: &mut HttpClient<EspHttpConnection>) -> Result<Vec<ApiAircraft>> {
-    let url = "http://192.168.0.165:3000/api/aircraft";
+fn request_planes(client: &mut HttpClient<EspHttpConnection>) -> Result<Vec<ApiAircraft>> {
+    request(client, &format!("{API_BASE}/api/aircraft"))
+}
 
+fn request_airport(client: &mut HttpClient<EspHttpConnection>) -> Result<Option<ApiAirport>> {
+    request(client, &format!("{API_BASE}/api/airports"))
+}
+
+fn request<T: serde::de::DeserializeOwned>(
+    client: &mut HttpClient<EspHttpConnection>,
+    url: &str,
+) -> Result<T> {
     let mut resp = client.get(url)?.submit()?;
-    let mut buf =  [0u8; 1024];
+    anyhow::ensure!(resp.status() == 200, "HTTP {}", resp.status());
+    let mut buf = [0u8; 1024];
     let mut body = Vec::new();
     loop {
         let bytes = resp.read(&mut buf)?;
@@ -137,9 +206,57 @@ pub fn request_planes(client: &mut HttpClient<EspHttpConnection>) -> Result<Vec<
         }
         body.extend_from_slice(&buf[..bytes]);
     }
-    let json = serde_json::from_slice(&body)?;
-    Ok(json)
+    Ok(serde_json::from_slice(&body)?)
+}
 
+fn redraw(
+      display: &mut RadarDisplay,
+      scale: RadarScale,
+      aircraft: &[Aircraft],
+      airport: Option<&Airport>,
+  ) -> Result<()> {
+      rusty_radar_graphics::draw(
+          display,
+          scale,
+          aircraft,
+          airport,
+          156.0,
+      )
+      .map_err(|e| anyhow!("{e:?}"))?;
+
+      display.flush().map_err(|e| anyhow!("{e:?}"))?;
+
+      Ok(())
+  }
+
+fn show_error(display: &mut RadarDisplay, message: &str) -> Result<()> {
+    rusty_radar_graphics::draw_error(display, message).map_err(|e| anyhow!("{e:?}"))?;
+    display.flush().map_err(|e| anyhow!("{e:?}"))?;
+    Ok(())
+}
+
+fn refresh(
+    display: &mut RadarDisplay,
+    client: &mut HttpClient<EspHttpConnection>,
+    scale: RadarScale,
+    airport: Option<&Airport>,
+) -> Result<()> {
+    match request_planes(client) {
+        Ok(api_aircraft) => {
+            let aircraft = api_aircraft
+                .iter()
+                .map(ApiAircraft::to_aircraft)
+                .collect::<Vec<_>>();
+
+            redraw(display, scale, &aircraft, airport)?;
+        }
+        Err(error) => {
+            log::error!("Failed to receive aircraft: {error:?}");
+            show_error(display, "Server\nunreachable")?;
+        }
+    }
+
+    Ok(())
 }
 
 fn track_to_heading(track: f64) -> Option<f32> {
@@ -155,13 +272,6 @@ fn the_real_main() -> Result<(), Error> {
     let peripherals = Peripherals::take()?;
     let sys_loop = EspSystemEventLoop::take()?;
     let nvs = EspDefaultNvsPartition::take()?;
-    let mut wifi = BlockingWifi::wrap(
-        EspWifi::new(peripherals.modem,
-            sys_loop.clone(),
-            Some(nvs))?,
-        sys_loop)?;
-
-    utils::connect_wifi(&mut wifi)?;
 
     log::info!("Spawning run thread");
     // buffered graphics needs a larger than default stack size
@@ -175,6 +285,7 @@ fn the_real_main() -> Result<(), Error> {
             log::info!("Initalising display");
             let mut lcd_bl = PinDriver::output(pins.gpio2)?;
             let mut lcd_rst = PinDriver::output(pins.gpio14)?;
+            // convert to buffered here as returning it from a function stack overflows
             let mut display_device = initalise_display(
                 peripherals.spi2,
                 pins.gpio10,
@@ -198,28 +309,57 @@ fn the_real_main() -> Result<(), Error> {
                 &mut delay,
             )?;
 
-            // mock some planes
-            // let mut simulated_planes = [
-            //     SimCraft::new(),
-            //     SimCraft::new(),
-            //     SimCraft::new(),
-            //     SimCraft::new(),
-            //     SimCraft::new(),
-            // ];
+            log::info!("Initalising wifi");
+            let mut wifi = BlockingWifi::wrap(
+                EspWifi::new(peripherals.modem, sys_loop.clone(), Some(nvs))?,
+                sys_loop,
+            )?;
+            utils::start_wifi_driver(&mut wifi)?;
+
+            loop {
+                match utils::connect_wifi(&mut wifi) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        log::error!("wifi connect failed: {error:?}");
+                        show_error(&mut display_device, "WiFi failed\nretrying...")?;
+                        let _ = wifi.disconnect();
+                        block_on(Timer::after(Duration::from_secs(5)));
+                    }
+                }
+            }
 
             let connection = EspHttpConnection::new(&Default::default())?;
             let mut client = HttpClient::wrap(connection);
-            let mut raw_aircraft: Vec<ApiAircraft> = Vec::new();
+            let raw_airport = match request_airport(&mut client) {
+                Ok(airport) => airport,
+                Err(error) => {
+                    log::warn!("Failed to fetch airport: {error:?}");
+                    None
+                }
+            };
+
+            let runways;
+
+            let airport = if let Some(raw) = &raw_airport {
+                runways = raw.runways
+                    .iter()
+                    .map(ApiRunway::to_runway)
+                    .collect::<Vec<_>>();
+
+                Some(raw.to_airport(&runways))
+            } else {
+                None
+            };
 
             let mut scale = RadarScale::Km30;
-            let mut redraw = |scale: RadarScale, aircraft: &[Aircraft]| -> Result<(), Error> {
-                rusty_radar_graphics::draw(&mut display_device, scale, aircraft, 156.0)
-                    .map_err(|error| anyhow!("{error:?}"))?;
-                display_device
-                    .flush()
-                    .map_err(|error| anyhow!("{error:?}"))?;
-                Ok(())
-            };
+            // let mut redraw = |scale: RadarScale, aircraft: &[Aircraft]| -> Result<(), Error> {
+            //     rusty_radar_graphics::draw(&mut display_device, scale, aircraft, 156.0)
+            //         .map_err(|error| anyhow!("{error:?}"))?;
+            //     display_device
+            //         .flush()
+            //         .map_err(|error| anyhow!("{error:?}"))?;
+            //     Ok(())
+            // };
 
             let update_timeout = Duration::from_secs(2);
             let mut next_update = Instant::now() + update_timeout;
@@ -244,49 +384,13 @@ fn the_real_main() -> Result<(), Error> {
 
                         if event.gesture_type == Gesture::SingleClick {
                             scale = scale.next();
-
-                            match request_planes(&mut client) {
-                                Ok(new_aircraft) => {
-                                    raw_aircraft = new_aircraft;
-                                }
-                                Err(error) => {
-                                    panic!()
-                                }
-                            }
-
-                            let aircraft = raw_aircraft
-                                .iter()
-                                .map(|aircraft| {
-                                    let track = aircraft.track.and_then(track_to_heading).unwrap_or(0.0);
-                                    rusty_radar_graphics::Aircraft::new(aircraft.position_offset.x as f32, aircraft.position_offset.y as f32, track, &aircraft.label)
-                                })
-                                .collect::<Vec<_>>();
-
-                            redraw(scale, &aircraft)?;
+                            refresh(&mut display_device, &mut client, scale, airport.as_ref())?;
                         }
                     }
                     // timeout
                     Err(_) => {
-                        match request_planes(&mut client) {
-                            Ok(new_aircraft) => {
-                                raw_aircraft = new_aircraft;
-                            }
-                            Err(error) => {
-                                panic!()
-                            }
-                        }
-
-                        let aircraft = raw_aircraft
-                            .iter()
-                            .map(|aircraft| {
-                                let track = aircraft.track.and_then(track_to_heading).unwrap_or(0.0);
-                                rusty_radar_graphics::Aircraft::new(aircraft.position_offset.x as f32, aircraft.position_offset.y as f32, track, &aircraft.label)
-                            })
-                            .collect::<Vec<_>>();
-
-                        redraw(scale, &aircraft)?;
+                        refresh(&mut display_device, &mut client, scale, airport.as_ref())?;
                         next_update = Instant::now() + update_timeout;
-
                     }
                 }
             }

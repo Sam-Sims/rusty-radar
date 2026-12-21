@@ -1,5 +1,7 @@
 #![no_std]
 pub mod aircraft;
+mod airport;
+mod geometry;
 mod radar;
 
 use embedded_graphics::{
@@ -13,7 +15,11 @@ use embedded_graphics::{
     text::{Alignment, Baseline, Text, TextStyleBuilder},
 };
 
-pub use crate::aircraft::Aircraft;
+use crate::geometry::Projection;
+pub use crate::{
+    aircraft::Aircraft,
+    airport::{Airport, Runway},
+};
 
 // config
 const COMPASS_HEADING_FONT: &MonoFont<'static> = &FONT_9X18_BOLD;
@@ -25,6 +31,9 @@ const RADAR_COLOUR: Rgb565 = Rgb565::WHITE;
 const OUTER_MARGIN: i32 = 0;
 const SCALE_X_OFFSET: i32 = 15;
 const SCALE_Y_OFFSET: i32 = 7;
+
+const ERROR_FONT: &MonoFont<'static> = &FONT_6X9;
+const ERROR_COLOUR: Rgb565 = Rgb565::RED;
 
 #[derive(Clone, Copy)]
 pub enum RadarScale {
@@ -63,6 +72,7 @@ pub fn draw<D>(
     target: &mut D,
     scale: RadarScale,
     aircraft: &[Aircraft],
+    airport: Option<&Airport>,
     top_heading: f32,
 ) -> Result<(), D::Error>
 where
@@ -72,26 +82,30 @@ where
     let center = bounds.center();
     let radar_radius = radar::calculate_radius(bounds);
 
+    let projection = Projection::new(center, radar_radius, scale, top_heading);
+
     target.clear(Rgb565::BLACK)?;
     radar::draw_face(target, top_heading, center, radar_radius)?;
+    if let Some(airport) = airport {
+        airport.draw(target, &projection)?;
+    }
     draw_scale(target, scale)?;
-    draw_planes(target, aircraft, top_heading, center, radar_radius, scale)?;
+    draw_planes(target, aircraft, &projection, top_heading)?;
+
     Ok(())
 }
 
 fn draw_planes<D>(
     target: &mut D,
     planes: &[Aircraft],
+    projection: &Projection,
     top_heading: f32,
-    center: Point,
-    radar_radius: i32,
-    scale: RadarScale,
 ) -> Result<(), D::Error>
 where
     D: DrawTarget<Color = Rgb565>,
 {
     for plane in planes {
-        plane.draw(target, top_heading, center, radar_radius, scale)?;
+        plane.draw(target, projection, top_heading)?;
     }
 
     Ok(())
@@ -124,5 +138,23 @@ where
         scale_text_style,
     )
     .draw(target)?;
+    Ok(())
+}
+
+pub fn draw_error<D>(target: &mut D, message: &str) -> Result<(), D::Error>
+where
+    D: DrawTarget<Color = Rgb565>,
+{
+    let middle = target.bounding_box().center();
+
+    target.clear(Rgb565::BLACK)?;
+
+    let style = MonoTextStyle::new(ERROR_FONT, ERROR_COLOUR);
+    let text_style = TextStyleBuilder::new()
+        .alignment(Alignment::Center)
+        .baseline(Baseline::Middle)
+        .build();
+
+    Text::with_text_style(message, middle, style, text_style).draw(target)?;
     Ok(())
 }

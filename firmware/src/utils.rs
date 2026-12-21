@@ -4,7 +4,7 @@ use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWif
 const SSID: &str = env!("WIFI_SSID");
 const PASSWORD: &str = env!("WIFI_PASS");
 
-pub fn connect_wifi(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Result<()> {
+pub fn start_wifi_driver(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Result<()> {
     let config: Configuration = Configuration::Client(ClientConfiguration {
         ssid: SSID.try_into().unwrap(),
         bssid: None,
@@ -16,14 +16,15 @@ pub fn connect_wifi(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Result<()> {
 
     wifi.set_configuration(&config)?;
     wifi.start()?;
-    log::info!("Attempt start wifi");
+    Ok(())
+}
 
+
+pub fn connect_wifi(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Result<()> {
+    log::info!("Attempt connect wifi");
     wifi.connect()?;
     log::info!("Connected");
-
     wifi.wait_netif_up()?;
-
     log::info!("Wifi netif up");
-
     Ok(())
 }
