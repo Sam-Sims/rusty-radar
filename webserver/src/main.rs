@@ -1,14 +1,18 @@
 use std::{env, sync::Arc};
 
-use anyhow::Result;
 use askama::Template;
-use axum::{Json, Router, extract::State, http::StatusCode, response::Html, routing::get};
+use axum::{Router, extract::State, http::StatusCode, response::Html, routing::get};
 use geo::{Bearing, Distance, Geodesic, Point};
 use serde::Serialize;
 use tokio::sync::RwLock;
 
+mod aircraft;
+mod airports;
 mod antenna;
-mod web;
+
+use aircraft::{Aircraft, DataSource};
+
+use crate::airports::get_airport;
 
 // pub static MY_LAT: LazyLock<Result<f64>> = LazyLock::new(|| {
 //     env::var("RUSTY_RADAR_LAT")
@@ -24,14 +28,11 @@ mod web;
 //         .context("Cannot parse RUSTY_RADAR_LON to float")
 // });
 
-pub const DIST: f32 = 16.20;
-
-use crate::web::poll_web_aicraft;
-
 #[derive(Clone)]
 struct AppState {
     data_source: DataSource,
     aircraft: Arc<RwLock<Vec<Aircraft>>>,
+    airport: Arc<RwLock<Option<Airport>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,9 +48,9 @@ pub struct RecieverLocation {
 }
 
 impl PositionOffset {
-    pub fn new(my_lat: f64, my_lon: f64, aircraft_lat: f64, aircraft_lon: f64) -> Self {
+    pub fn new(my_lat: f64, my_lon: f64, target_lat: f64, target_lon: f64) -> Self {
         let me = Point::new(my_lon, my_lat);
-        let aircraft = Point::new(aircraft_lon, aircraft_lat);
+        let aircraft = Point::new(target_lon, target_lat);
 
         let distance = Geodesic.distance(me, aircraft);
         let bearing = Geodesic.bearing(me, aircraft).to_radians();
@@ -62,26 +63,18 @@ impl PositionOffset {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct Aircraft {
-    hex: String,
-    callsign: String,
-    aircraft_type: String,
-    description: String,
-    altitude: u32,
-    flight_level: String,
-    squawk: Option<String>,
-    lat: f64,
-    lon: f64,
-    track: Option<f32>,
-    label: String,
-    timestamp: u64,
+pub struct Airport {
+    icao: String,
     position_offset: PositionOffset,
+    runways: Vec<Runway>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum DataSource {
-    Antenna,
-    Web,
+#[derive(Debug, Clone, Serialize)]
+pub struct Runway {
+    start: PositionOffset,
+    end: PositionOffset,
+    start_ident: String,
+    end_ident: String,
 }
 
 #[derive(Template)]
@@ -100,36 +93,15 @@ async fn index() -> Result<Html<String>, StatusCode> {
     Ok(Html(html))
 }
 
-async fn spawn_ingest_loop(state: AppState, reciver_location: RecieverLocation) {
-    let client = reqwest::Client::new();
-
-    loop {
-        let result = match state.data_source {
-            DataSource::Web => poll_web_aicraft(&client, &reciver_location).await,
-            DataSource::Antenna => !unimplemented!(),
-        };
-
-        match result {
-            Ok(aircraft) => {
-                *state.aircraft.write().await = aircraft;
-            }
-            Err(error) => {
-                tracing::error!("poll failed")
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    }
-}
-
-async fn get_aircraft(State(state): State<AppState>) -> Json<Vec<Aircraft>> {
-    let aircraft = state.aircraft.read().await.clone();
-    Json(aircraft)
-}
-
 async fn status() {}
 
 #[tokio::main]
 async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let port = env::var("RUSTY_RADAR_PORT").unwrap_or_else(|_| "3000".to_string());
     let data_dir = env::var("RUSTY_RADAR_DATA");
     let my_lon = env::var("RUSTY_RADAR_LON").unwrap().parse::<f64>().unwrap();
     let my_lat = env::var("RUSTY_RADAR_LAT").unwrap().parse::<f64>().unwrap();
@@ -139,21 +111,30 @@ async fn main() {
     };
 
     let aircraft = Arc::new(RwLock::new(Vec::new()));
+    let airport = Arc::new(RwLock::new(None));
 
     let state = AppState {
         data_source: DataSource::Web,
         aircraft: aircraft,
+        airport: airport,
     };
-    tokio::spawn(spawn_ingest_loop(state.clone(), my_location));
+
+    tokio::spawn(aircraft::spawn_ingest_loop(
+        state.clone(),
+        my_location.clone(),
+    ));
+    tokio::spawn(airports::spawn_ingest_loop(state.clone(), my_location));
 
     let api = Router::new()
-        .route("/aircraft", get(get_aircraft))
+        .route("/aircraft", get(aircraft::get_aircraft))
+        .route("/airports", get(get_airport))
         .route("/status", get(status))
         .with_state(state);
 
     let app = Router::new().route("/", get(index)).nest("/api", api);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
-    tracing::info!("Runnon server on 0.0.0.0:3000");
+    let addr = format!("0.0.0.0:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    tracing::info!("Running server on {addr}");
     axum::serve(listener, app).await.unwrap();
 }

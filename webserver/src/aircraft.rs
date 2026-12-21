@@ -1,7 +1,33 @@
 use anyhow::{Result, anyhow};
-use serde::Deserialize;
+use axum::{Json, extract::State};
+use serde::{Deserialize, Serialize};
 
-use crate::{Aircraft, DIST, PositionOffset, RecieverLocation};
+use crate::{AppState, PositionOffset, RecieverLocation};
+
+const DIST: f32 = 16.20;
+
+#[derive(Clone, Copy, Debug)]
+pub enum DataSource {
+    Antenna,
+    Web,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Aircraft {
+    hex: String,
+    callsign: String,
+    aircraft_type: String,
+    description: String,
+    altitude: u32,
+    flight_level: String,
+    squawk: Option<String>,
+    lat: f64,
+    lon: f64,
+    track: Option<f32>,
+    label: String,
+    timestamp: u64,
+    position_offset: PositionOffset,
+}
 
 #[derive(Debug, Deserialize)]
 struct Response {
@@ -10,7 +36,7 @@ struct Response {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct RawAPIAircraft {
+struct RawAPIAircraft {
     hex: Option<String>,
     #[serde(rename = "flight")]
     callsign: Option<String>,
@@ -88,7 +114,7 @@ impl TryFrom<(RawAPIAircraft, u64, &RecieverLocation)> for Aircraft {
     }
 }
 
-pub async fn poll_web_aicraft(
+async fn poll_web_aircraft(
     client: &reqwest::Client,
     my_location: &RecieverLocation,
 ) -> Result<Vec<Aircraft>> {
@@ -112,4 +138,30 @@ pub async fn poll_web_aicraft(
         .collect();
 
     Ok(aircraft)
+}
+
+pub(super) async fn spawn_ingest_loop(state: AppState, receiver_location: RecieverLocation) {
+    let client = reqwest::Client::new();
+
+    loop {
+        let result = match state.data_source {
+            DataSource::Web => poll_web_aircraft(&client, &receiver_location).await,
+            DataSource::Antenna => unimplemented!(),
+        };
+
+        match result {
+            Ok(aircraft) => {
+                *state.aircraft.write().await = aircraft;
+            }
+            Err(error) => {
+                tracing::error!(%error, "poll failed");
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+pub(super) async fn get_aircraft(State(state): State<AppState>) -> Json<Vec<Aircraft>> {
+    let aircraft = state.aircraft.read().await.clone();
+    Json(aircraft)
 }
